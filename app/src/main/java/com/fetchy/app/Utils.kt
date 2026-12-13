@@ -17,7 +17,7 @@ const val DEFAULT_UA =
 
 private val MEDIA_EXTENSIONS = setOf(
     "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "3gp", "wmv", "mpg", "mpeg",
-    "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac",
+    "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac", "m3u8",
 )
 
 fun formatBytes(bytes: Long): String {

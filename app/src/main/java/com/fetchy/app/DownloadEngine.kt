@@ -22,19 +22,31 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
+import javax.crypto.Cipher
+import javax.crypto.CipherInputStream
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
-/** An error retrying won't fix (404, server dropped Range support, etc.). */
+/** An error retrying won't fix (404, DRM, server dropped Range support, etc.). */
 class FatalDownloadException(message: String) : Exception(message)
 
 /**
- * IDM-style engine: probes the server, splits the file into byte ranges, downloads the ranges in
- * parallel into one pre-allocated file, retries on network errors and can resume after pause/restart.
+ * IDM-style engine.
+ *  - Plain files: probes the server, splits the file into byte ranges, downloads them in parallel,
+ *    retries on network errors and resumes after pause/restart.
+ *  - HLS streams (.m3u8): lists the available qualities, then downloads the chosen quality's segments in
+ *    parallel (AES-128 supported) and joins them into one file.
  */
 class DownloadEngine(private val app: Context, private val repo: DownloadRepository) {
 
@@ -43,6 +55,7 @@ class DownloadEngine(private val app: Context, private val repo: DownloadReposit
         const val MIN_PART_BYTES = 2L * 1024 * 1024
         const val MAX_RETRIES = 5
         const val MAX_SIMULTANEOUS_DOWNLOADS = 3
+        const val HLS_PARALLEL_SEGMENTS = 6
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -75,6 +88,30 @@ class DownloadEngine(private val app: Context, private val repo: DownloadReposit
                 id = id,
                 url = url.trim(),
                 fileName = sanitizeFileName(fileName ?: guessFileName(url)),
+                referer = referer,
+                userAgent = userAgent,
+                cookies = cookies,
+            )
+        )
+        start(id)
+        return id
+    }
+
+    /** Queues one quality of an HLS stream. [baseName] has no extension; it is added when the file is saved. */
+    fun enqueueHls(
+        playlistUrl: String,
+        baseName: String,
+        referer: String? = null,
+        userAgent: String? = null,
+        cookies: String? = null,
+    ): String {
+        val id = UUID.randomUUID().toString()
+        repo.add(
+            DownloadItem(
+                id = id,
+                url = playlistUrl,
+                hlsUrl = playlistUrl,
+                fileName = sanitizeFileName(baseName) + ".ts",
                 referer = referer,
                 userAgent = userAgent,
                 cookies = cookies,
@@ -117,12 +154,45 @@ class DownloadEngine(private val app: Context, private val repo: DownloadReposit
     fun delete(id: String) {
         jobs.remove(id)?.cancel()
         partFile(id).delete()
+        File(workDir, id).deleteRecursively()
         repo.remove(id)
     }
 
-    // ---------------------------------------------------------------- core
+    /**
+     * Looks at a link and lists what can be downloaded from it: every quality of an HLS stream,
+     * or the single file with its size. Throws with a readable message if it can't be downloaded.
+     */
+    suspend fun probeQualities(
+        url: String,
+        referer: String?,
+        userAgent: String?,
+        cookies: String?,
+    ): List<QualityOption> = withContext(Dispatchers.IO) {
+        val item = DownloadItem(
+            id = "probe", url = url, fileName = guessFileName(url),
+            referer = referer, userAgent = userAgent, cookies = cookies,
+        )
+        if (url.substringBefore('?').lowercase(Locale.ROOT).endsWith(".m3u8")) {
+            return@withContext hlsOptions(url, item)
+        }
+        val info = probe(item)
+        if (info.mimeType?.contains("mpegurl", ignoreCase = true) == true) {
+            return@withContext hlsOptions(url, item)
+        }
+        val size = if (info.totalBytes > 0) formatBytes(info.totalBytes) else "Unknown size"
+        listOf(QualityOption("Original file", "$size · ${info.fileName}", url, isHls = false))
+    }
 
-    private suspend fun run(id: String) = coroutineScope {
+    // ---------------------------------------------------------------- dispatch
+
+    private suspend fun run(id: String) {
+        val first = repo.get(id) ?: return
+        if (first.hlsUrl != null) runHls(id) else runFile(id)
+    }
+
+    // ---------------------------------------------------------------- plain files
+
+    private suspend fun runFile(id: String) = coroutineScope {
         var item = repo.get(id) ?: return@coroutineScope
         repo.update(id) { it.copy(status = Status.DOWNLOADING, error = null, speedBps = 0) }
 
@@ -311,6 +381,232 @@ class DownloadEngine(private val app: Context, private val repo: DownloadReposit
             }
         } finally {
             handle.dispose()
+        }
+    }
+
+    // ---------------------------------------------------------------- HLS streams
+
+    private suspend fun hlsOptions(url: String, item: DownloadItem): List<QualityOption> = coroutineScope {
+        val text = fetchText(url, item)
+
+        if (!isMasterPlaylist(text)) {
+            val media = parseMediaPlaylist(text, url)
+            media.problem?.let { throw FatalDownloadException(it) }
+            val detail = "${media.segments.size} parts · ${formatEta(media.durationSec.toLong())}"
+            return@coroutineScope listOf(QualityOption("Original quality", detail, url, isHls = true))
+        }
+
+        val variants = parseMasterPlaylist(text, url)
+            .sortedWith(compareByDescending<HlsVariant> { it.height }.thenByDescending { it.bandwidth })
+        if (variants.isEmpty()) throw FatalDownloadException("No downloadable qualities were found in this stream")
+
+        variants.map { v ->
+            async {
+                // Reading each quality's playlist gives its real duration, so the size estimate is meaningful.
+                val seconds = runCatching { parseMediaPlaylist(fetchText(v.url, item), v.url).durationSec }
+                    .getOrDefault(0.0)
+                val details = mutableListOf<String>()
+                if (v.width > 0 && v.height > 0) details += "${v.width}×${v.height}"
+                if (v.bandwidth > 0) details += String.format(Locale.US, "%.1f Mbps", v.bandwidth / 1_000_000.0)
+                if (seconds > 0 && v.bandwidth > 0) details += "~" + formatBytes((v.bandwidth / 8.0 * seconds).toLong())
+                if (v.separateAudio) details += "video only (audio is a separate track)"
+                val label = when {
+                    v.height > 0 -> qualityLabel(v.height)
+                    v.bandwidth > 0 -> "${v.bandwidth / 1000} kbps"
+                    else -> "Stream"
+                }
+                QualityOption(label, details.joinToString(" · "), v.url, isHls = true)
+            }
+        }.awaitAll()
+    }
+
+    private suspend fun runHls(id: String) = coroutineScope {
+        val item = repo.get(id) ?: return@coroutineScope
+        val playlistUrl = item.hlsUrl ?: return@coroutineScope
+        repo.update(id) { it.copy(status = Status.DOWNLOADING, error = null, speedBps = 0) }
+
+        val media = parseMediaPlaylist(fetchText(playlistUrl, item), playlistUrl)
+        media.problem?.let { throw FatalDownloadException(it) }
+        if (media.segments.isEmpty()) throw FatalDownloadException("This playlist has no video parts")
+
+        val total = media.segments.size
+        val dir = File(workDir, id).also { it.mkdirs() }
+        val segFiles = List(total) { File(dir, "seg_$it") }
+        val initFile = File(dir, "init")
+
+        // Resume: anything already fully saved is skipped.
+        val bytes = AtomicLong(0)
+        val done = AtomicInteger(0)
+        for (f in segFiles) if (f.exists()) {
+            bytes.addAndGet(f.length())
+            done.incrementAndGet()
+        }
+        if (initFile.exists()) bytes.addAndGet(initFile.length())
+
+        var name = item.fileName
+        if (media.initUrl != null && name.endsWith(".ts")) name = name.removeSuffix(".ts") + ".mp4"
+        repo.update(id) {
+            it.copy(fileName = name, segmentsTotal = total, segmentsDone = done.get(), bytesDone = bytes.get())
+        }
+
+        val keyCache = ConcurrentHashMap<String, ByteArray>()
+
+        val ticker = launch {
+            var lastBytes = bytes.get()
+            var lastTime = System.nanoTime()
+            var lastPersist = lastTime
+            var speed = 0L
+            while (isActive) {
+                delay(500)
+                val now = System.nanoTime()
+                val b = bytes.get()
+                val d = done.get()
+                val instant = (b - lastBytes) * 1_000_000_000L / (now - lastTime).coerceAtLeast(1)
+                speed = if (speed == 0L) instant else (speed * 0.6 + instant * 0.4).toLong()
+                lastBytes = b
+                lastTime = now
+                val persist = now - lastPersist > 3_000_000_000L
+                if (persist) lastPersist = now
+                val estimate = if (d > 0) b * total / d else -1L
+                repo.update(id, persist) {
+                    it.copy(segmentsDone = d, bytesDone = b, totalBytes = estimate, speedBps = speed)
+                }
+            }
+        }
+
+        try {
+            media.initUrl?.let { u ->
+                if (!initFile.exists()) downloadToFile(u, item, initFile, null, bytes)
+            }
+            val permits = Semaphore(HLS_PARALLEL_SEGMENTS)
+            segFiles.indices
+                .filter { !segFiles[it].exists() }
+                .map { i ->
+                    async {
+                        permits.withPermit {
+                            val seg = media.segments[i]
+                            val cipher = seg.key?.let { cipherFactory(it, seg.seq, item, keyCache) }
+                            downloadToFile(seg.url, item, segFiles[i], cipher, bytes)
+                            done.incrementAndGet()
+                        }
+                    }
+                }
+                .awaitAll()
+        } finally {
+            ticker.cancel()
+            withContext(NonCancellable) {
+                repo.update(id) { it.copy(segmentsDone = done.get(), bytesDone = bytes.get(), speedBps = 0) }
+            }
+        }
+
+        if (segFiles.any { !it.exists() }) throw IOException("Some parts are missing")
+
+        // ---- join the parts into one file and move it to Downloads
+        val out = partFile(id)
+        FileOutputStream(out).buffered(256 * 1024).use { sink ->
+            if (media.initUrl != null) initFile.inputStream().use { it.copyTo(sink) }
+            for (f in segFiles) f.inputStream().use { it.copyTo(sink) }
+        }
+        dir.deleteRecursively()
+        val size = out.length()
+        val mime = if (name.endsWith(".mp4")) "video/mp4" else "video/mp2t"
+        val uri = exportToDownloads(app, out, name, mime)
+        repo.update(id) {
+            it.copy(
+                status = Status.COMPLETED, savedUri = uri.toString(), mimeType = mime, fileName = name,
+                totalBytes = size, bytesDone = size, speedBps = 0, error = null,
+            )
+        }
+    }
+
+    /** Downloads one small file (a segment) with retries; decrypts on the fly when [makeCipher] is given. */
+    private suspend fun downloadToFile(
+        url: String,
+        item: DownloadItem,
+        dest: File,
+        makeCipher: (() -> Cipher)?,
+        bytes: AtomicLong,
+    ) {
+        var attempt = 0
+        while (true) {
+            val tmp = File(dest.path + ".tmp")
+            var written = 0L
+            try {
+                val call = client.newCall(Request.Builder().url(url).applyHeaders(item).build())
+                val handle = currentCoroutineContext().job.invokeOnCompletion { if (it != null) call.cancel() }
+                try {
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            val msg = "Server answered HTTP ${resp.code}"
+                            if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) {
+                                throw FatalDownloadException(msg)
+                            }
+                            throw IOException(msg)
+                        }
+                        val body = resp.body ?: throw IOException("Empty response")
+                        var input: InputStream = body.byteStream()
+                        if (makeCipher != null) input = CipherInputStream(input, makeCipher())
+                        FileOutputStream(tmp).use { out ->
+                            val buffer = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                out.write(buffer, 0, n)
+                                written += n
+                                bytes.addAndGet(n.toLong())
+                            }
+                        }
+                    }
+                } finally {
+                    handle.dispose()
+                }
+                if (!tmp.renameTo(dest)) throw IOException("Could not save a video part")
+                return
+            } catch (e: IOException) {
+                bytes.addAndGet(-written)
+                tmp.delete()
+                currentCoroutineContext().ensureActive()
+                if (++attempt > MAX_RETRIES) throw e
+                delay(1000L * attempt)
+            }
+        }
+    }
+
+    private fun cipherFactory(
+        key: HlsKey,
+        sequence: Long,
+        item: DownloadItem,
+        cache: ConcurrentHashMap<String, ByteArray>,
+    ): () -> Cipher {
+        val keyBytes = cache.getOrPut(key.uri) { fetchBytes(key.uri, item) }
+        if (keyBytes.size != 16) throw FatalDownloadException("This stream uses an unsupported encryption key.")
+        val iv = key.iv ?: ByteArray(16).also { array ->
+            var s = sequence
+            for (i in 15 downTo 8) {
+                array[i] = (s and 0xff).toByte()
+                s = s shr 8
+            }
+        }
+        return {
+            Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
+            }
+        }
+    }
+
+    private fun fetchText(url: String, item: DownloadItem): String {
+        val request = Request.Builder().url(url).applyHeaders(item).build()
+        client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw FatalDownloadException("Server answered HTTP ${resp.code}")
+            return resp.body?.string() ?: ""
+        }
+    }
+
+    private fun fetchBytes(url: String, item: DownloadItem): ByteArray {
+        val request = Request.Builder().url(url).applyHeaders(item).build()
+        client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw FatalDownloadException("Couldn't get the decryption key (HTTP ${resp.code})")
+            return resp.body?.bytes() ?: ByteArray(0)
         }
     }
 

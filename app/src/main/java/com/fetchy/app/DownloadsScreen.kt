@@ -187,15 +187,23 @@ private fun DownloadCard(
 
 private fun statusLine(i: DownloadItem): String = when (i.status) {
     Status.QUEUED -> "Queued"
-    Status.DOWNLOADING ->
-        if (i.totalBytes > 0 && i.downloadedBytes >= i.totalBytes) "Saving to Downloads…"
-        else buildString {
-            append("${formatBytes(i.downloadedBytes)} / ${formatBytes(i.totalBytes)}")
+    Status.DOWNLOADING -> when {
+        i.hlsUrl != null && i.segmentsTotal > 0 && i.segmentsDone >= i.segmentsTotal -> "Joining parts & saving…"
+        i.hlsUrl == null && i.totalBytes > 0 && i.downloadedBytes >= i.totalBytes -> "Saving to Downloads…"
+        else -> buildString {
+            if (i.hlsUrl != null && i.segmentsTotal > 0) {
+                append("Part ${i.segmentsDone}/${i.segmentsTotal} · ${formatBytes(i.downloadedBytes)}")
+            } else {
+                append("${formatBytes(i.downloadedBytes)} / ${formatBytes(i.totalBytes)}")
+            }
             if (i.speedBps > 0) {
                 append(" · ${formatBytes(i.speedBps)}/s")
-                if (i.totalBytes > 0) append(" · ${formatEta((i.totalBytes - i.downloadedBytes) / i.speedBps)} left")
+                if (i.totalBytes > i.downloadedBytes) {
+                    append(" · ${formatEta((i.totalBytes - i.downloadedBytes) / i.speedBps)} left")
+                }
             }
         }
+    }
     Status.PAUSED -> "Paused · ${formatBytes(i.downloadedBytes)} / ${formatBytes(i.totalBytes)}"
     Status.COMPLETED -> "Completed · ${formatBytes(i.totalBytes)} · saved in Downloads/Fetchy"
     Status.FAILED -> "Failed: ${i.error ?: "unknown error"}"

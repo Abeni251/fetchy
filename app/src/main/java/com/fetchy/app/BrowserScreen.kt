@@ -54,7 +54,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONArray
 import org.json.JSONTokener
 
-data class MediaCandidate(val url: String, val name: String, val referer: String?)
+data class MediaCandidate(
+    val url: String,
+    val name: String,
+    val referer: String?,
+    val title: String? = null,
+)
 
 private const val SCAN_JS = """
 (function () {
@@ -119,7 +124,14 @@ class BrowserController(context: Context) {
     private fun addMedia(url: String, referer: String?, name: String? = null) {
         if (!url.startsWith("http", ignoreCase = true)) return
         if (media.size >= 50 || media.any { it.url == url }) return
-        media.add(MediaCandidate(url, name ?: guessFileName(url), referer?.takeIf { it.isNotBlank() }))
+        media.add(
+            MediaCandidate(
+                url = url,
+                name = name ?: guessFileName(url),
+                referer = referer?.takeIf { it.isNotBlank() },
+                title = webView.title?.takeIf { it.isNotBlank() },
+            )
+        )
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -226,7 +238,14 @@ fun BrowserScreen(controller: BrowserController, onDownload: (MediaCandidate) ->
             LazyColumn {
                 items(controller.media.toList()) { candidate ->
                     ListItem(
-                        headlineContent = { Text(candidate.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        headlineContent = {
+                            val isStream = candidate.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+                            Text(
+                                if (isStream) "Video stream · ${candidate.title ?: candidate.name}" else candidate.name,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                         supportingContent = { Text(candidate.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         trailingContent = {
                             IconButton(onClick = {

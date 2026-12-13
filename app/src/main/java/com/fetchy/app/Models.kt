@@ -33,8 +33,28 @@ data class DownloadItem(
     val savedUri: String? = null,
     val mimeType: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
+    // HLS (streaming playlist) downloads: set when the item is a stream rather than a single file.
+    val hlsUrl: String? = null,
+    val segmentsTotal: Int = 0,
+    val segmentsDone: Int = 0,
+    val bytesDone: Long = 0L,
 ) {
-    val downloadedBytes: Long get() = parts.sumOf { it.downloaded }
+    val downloadedBytes: Long
+        get() = if (hlsUrl != null) bytesDone else parts.sumOf { it.downloaded }
+
     val progress: Float
-        get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
+        get() = when {
+            hlsUrl != null ->
+                if (segmentsTotal > 0) (segmentsDone.toFloat() / segmentsTotal).coerceIn(0f, 1f) else 0f
+            totalBytes > 0 -> (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+            else -> 0f
+        }
 }
+
+/** One row in the "Choose quality" list. */
+data class QualityOption(
+    val label: String,
+    val detail: String,
+    val url: String,
+    val isHls: Boolean,
+)

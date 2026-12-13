@@ -125,6 +125,30 @@ fun FetchyRoot(incomingUrl: String?, onIncomingHandled: () -> Unit) {
     }
     SideEffect { browser.onDirectDownload = startFromBrowser }
 
+    // Every normal download goes through the quality picker first.
+    var pending by remember { mutableStateOf<MediaCandidate?>(null) }
+    pending?.let { candidate ->
+        val userAgent = browser.webView.settings.userAgentString
+        val cookie = CookieManager.getInstance().getCookie(candidate.url)
+        QualityDialog(
+            candidate = candidate,
+            engine = app.engine,
+            userAgent = userAgent,
+            cookies = cookie,
+            onPick = { option ->
+                if (option.isHls) {
+                    val base = candidate.title ?: candidate.name.substringBeforeLast('.')
+                    app.engine.enqueueHls(option.url, "$base ${option.label}", candidate.referer, userAgent, cookie)
+                } else {
+                    app.engine.enqueue(option.url, candidate.name, candidate.referer, userAgent, cookie)
+                }
+                pending = null
+                Toast.makeText(context, "Download started", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { pending = null },
+        )
+    }
+
     // In the browser tab, Back walks page history first, then returns to Downloads.
     BackHandler(enabled = tab == 1) {
         if (browser.webView.canGoBack()) browser.webView.goBack() else tab = 0
@@ -154,14 +178,14 @@ fun FetchyRoot(incomingUrl: String?, onIncomingHandled: () -> Unit) {
                     items = items,
                     prefillUrl = incomingUrl,
                     onPrefillConsumed = onIncomingHandled,
-                    onAdd = { app.engine.enqueue(it) },
+                    onAdd = { url -> pending = MediaCandidate(url, guessFileName(url), null) },
                     onPause = app.engine::pause,
                     onResume = app.engine::start,
                     onDelete = app.engine::delete,
                     onOpen = { openFile(context, it) },
                 )
             } else {
-                BrowserScreen(controller = browser, onDownload = startFromBrowser)
+                BrowserScreen(controller = browser, onDownload = { pending = it })
             }
         }
     }
