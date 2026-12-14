@@ -41,6 +41,12 @@ class GrabLinkActivity : ComponentActivity() {
                             finish()
                         },
                         onDismiss = { finish() },
+                        onOpenInBrowser = { url ->
+                            startActivity(
+                                Intent(this, MainActivity::class.java).putExtra("open_in_browser", url)
+                            )
+                            finish()
+                        },
                     )
                 }
             }

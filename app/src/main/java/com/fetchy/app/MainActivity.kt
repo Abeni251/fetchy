@@ -65,6 +65,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 class MainActivity : ComponentActivity() {
 
     private var incomingUrl by mutableStateOf<String?>(null)
+    private var browserUrl by mutableStateOf<String?>(null)
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -87,6 +88,8 @@ class MainActivity : ComponentActivity() {
                     FetchyRoot(
                         incomingUrl = incomingUrl,
                         onIncomingHandled = { incomingUrl = null },
+                        browserUrl = browserUrl,
+                        onBrowserUrlHandled = { browserUrl = null },
                     )
                 }
             }
@@ -99,6 +102,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        intent?.getStringExtra("open_in_browser")?.let {
+            browserUrl = it
+            incomingUrl = null
+            return
+        }
         val text = when (intent?.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
             Intent.ACTION_VIEW -> intent.dataString
@@ -122,7 +130,12 @@ fun FetchyTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-fun FetchyRoot(incomingUrl: String?, onIncomingHandled: () -> Unit) {
+fun FetchyRoot(
+    incomingUrl: String?,
+    onIncomingHandled: () -> Unit,
+    browserUrl: String? = null,
+    onBrowserUrlHandled: () -> Unit = {},
+) {
     val context = LocalContext.current
     val app = context.fetchy
     val items by app.repo.items.collectAsStateWithLifecycle()
@@ -130,6 +143,13 @@ fun FetchyRoot(incomingUrl: String?, onIncomingHandled: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(0) }
 
     LaunchedEffect(incomingUrl) { if (incomingUrl != null) tab = 0 }
+    LaunchedEffect(browserUrl) {
+        if (browserUrl != null) {
+            tab = 1
+            browser.load(browserUrl)
+            onBrowserUrlHandled()
+        }
+    }
 
     val startFromBrowser: (MediaCandidate) -> Unit = { candidate ->
         app.engine.enqueue(
@@ -159,6 +179,11 @@ fun FetchyRoot(incomingUrl: String?, onIncomingHandled: () -> Unit) {
                 Toast.makeText(context, "Download started", Toast.LENGTH_SHORT).show()
             },
             onDismiss = { pending = null },
+            onOpenInBrowser = { url ->
+                pending = null
+                tab = 1
+                browser.load(url)
+            },
         )
     }
 

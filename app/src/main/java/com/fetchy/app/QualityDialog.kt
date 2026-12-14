@@ -56,6 +56,7 @@ fun QualityDialog(
     cookies: String?,
     onPick: (QualityOption) -> Unit,
     onDismiss: () -> Unit,
+    onOpenInBrowser: ((String) -> Unit)? = null,
 ) {
     var options by remember(candidate) { mutableStateOf<List<QualityOption>?>(null) }
     var error by remember(candidate) { mutableStateOf<String?>(null) }
@@ -96,7 +97,12 @@ fun QualityDialog(
                 }
             }
         },
-        confirmButton = {},
+        confirmButton = {
+            // Random websites often hide their video from yt-dlp; the in-app browser can catch it as it loads.
+            if (failure != null && onOpenInBrowser != null && candidate.url.startsWith("http")) {
+                TextButton(onClick = { onOpenInBrowser(candidate.url) }) { Text("Find video in browser") }
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
