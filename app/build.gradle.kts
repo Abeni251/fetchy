@@ -15,6 +15,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     buildTypes {
@@ -32,6 +33,10 @@ android {
     buildFeatures {
         compose = true
     }
+    packaging {
+        // yt-dlp's bundled Python runs from native libs, which must be extracted to disk.
+        jniLibs { useLegacyPackaging = true }
+    }
 }
 
 dependencies {
@@ -47,4 +52,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // yt-dlp (YouTube, Facebook, Instagram, TikTok, X and ~1000 other sites) + ffmpeg for merging video and audio
+    implementation("io.github.junkfood02.youtubedl-android:library:0.16.0")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.16.0")
 }

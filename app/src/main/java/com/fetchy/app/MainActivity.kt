@@ -136,7 +136,12 @@ fun FetchyRoot(incomingUrl: String?, onIncomingHandled: () -> Unit) {
             userAgent = userAgent,
             cookies = cookie,
             onPick = { option ->
-                if (option.isHls) {
+                if (option.ytArgs != null) {
+                    app.engine.enqueueYtdl(
+                        option.url, option.title ?: candidate.name, option.ytArgs,
+                        candidate.referer, userAgent, cookie,
+                    )
+                } else if (option.isHls) {
                     val base = candidate.title ?: candidate.name.substringBeforeLast('.')
                     app.engine.enqueueHls(option.url, "$base ${option.label}", candidate.referer, userAgent, cookie)
                 } else {

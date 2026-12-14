@@ -38,12 +38,22 @@ data class DownloadItem(
     val segmentsTotal: Int = 0,
     val segmentsDone: Int = 0,
     val bytesDone: Long = 0L,
+    // yt-dlp downloads (page links from YouTube, Facebook, TikTok, ...).
+    val ytdlp: Boolean = false,
+    val ytArgs: List<String> = emptyList(),
+    val percent: Float = 0f,
+    val etaSec: Long = -1L,
 ) {
     val downloadedBytes: Long
-        get() = if (hlsUrl != null) bytesDone else parts.sumOf { it.downloaded }
+        get() = when {
+            ytdlp -> if (totalBytes > 0) (totalBytes * percent / 100f).toLong() else 0L
+            hlsUrl != null -> bytesDone
+            else -> parts.sumOf { it.downloaded }
+        }
 
     val progress: Float
         get() = when {
+            ytdlp -> (percent / 100f).coerceIn(0f, 1f)
             hlsUrl != null ->
                 if (segmentsTotal > 0) (segmentsDone.toFloat() / segmentsTotal).coerceIn(0f, 1f) else 0f
             totalBytes > 0 -> (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
@@ -57,4 +67,6 @@ data class QualityOption(
     val detail: String,
     val url: String,
     val isHls: Boolean,
+    val ytArgs: List<String>? = null,
+    val title: String? = null,
 )

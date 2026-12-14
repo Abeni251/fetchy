@@ -149,7 +149,7 @@ private fun DownloadCard(
 
             when {
                 item.status == Status.COMPLETED -> Unit
-                item.totalBytes > 0 -> LinearProgressIndicator(
+                item.totalBytes > 0 || item.ytdlp -> LinearProgressIndicator(
                     progress = { item.progress },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -188,6 +188,12 @@ private fun DownloadCard(
 private fun statusLine(i: DownloadItem): String = when (i.status) {
     Status.QUEUED -> "Queued"
     Status.DOWNLOADING -> when {
+        i.ytdlp -> if (i.percent >= 100f) "Merging & saving…" else buildString {
+            append("${i.percent.toInt()}%")
+            if (i.totalBytes > 0) append(" of ${formatBytes(i.totalBytes)}")
+            if (i.speedBps > 0) append(" · ${formatBytes(i.speedBps)}/s")
+            if (i.etaSec > 0) append(" · ${formatEta(i.etaSec)} left")
+        }
         i.hlsUrl != null && i.segmentsTotal > 0 && i.segmentsDone >= i.segmentsTotal -> "Joining parts & saving…"
         i.hlsUrl == null && i.totalBytes > 0 && i.downloadedBytes >= i.totalBytes -> "Saving to Downloads…"
         else -> buildString {
@@ -204,7 +210,9 @@ private fun statusLine(i: DownloadItem): String = when (i.status) {
             }
         }
     }
-    Status.PAUSED -> "Paused · ${formatBytes(i.downloadedBytes)} / ${formatBytes(i.totalBytes)}"
+    Status.PAUSED ->
+        if (i.ytdlp) "Paused · ${i.percent.toInt()}%"
+        else "Paused · ${formatBytes(i.downloadedBytes)} / ${formatBytes(i.totalBytes)}"
     Status.COMPLETED -> "Completed · ${formatBytes(i.totalBytes)} · saved in Downloads/Fetchy"
     Status.FAILED -> "Failed: ${i.error ?: "unknown error"}"
 }

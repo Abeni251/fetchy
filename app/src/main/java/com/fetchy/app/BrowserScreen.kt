@@ -203,6 +203,14 @@ fun BrowserScreen(controller: BrowserController, onDownload: (MediaCandidate) ->
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = { controller.load(address) }),
             )
+            IconButton(onClick = {
+                val page = controller.pageUrl
+                if (page.startsWith("http")) {
+                    onDownload(MediaCandidate(page, guessFileName(page), page, controller.webView.title))
+                }
+            }) {
+                Icon(Icons.Default.Download, contentDescription = "Download video from this page")
+            }
             IconButton(onClick = { controller.rescan() }) {
                 Icon(Icons.Default.Refresh, contentDescription = "Scan page for media")
             }

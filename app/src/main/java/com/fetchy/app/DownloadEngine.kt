@@ -1,7 +1,15 @@
 package com.fetchy.app
 
 import android.content.Context
+import android.net.Uri
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLException
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.youtubedl_android.mapper.VideoFormat
+import com.yausername.youtubedl_android.mapper.VideoInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,6 +56,7 @@ class FatalDownloadException(message: String) : Exception(message)
  *  - HLS streams (.m3u8): lists the available qualities, then downloads the chosen quality's segments in
  *    parallel (AES-128 supported) and joins them into one file.
  */
+@OptIn(InternalCoroutinesApi::class)
 class DownloadEngine(private val app: Context, private val repo: DownloadRepository) {
 
     private companion object {
@@ -172,6 +181,27 @@ class DownloadEngine(private val app: Context, private val repo: DownloadReposit
             id = "probe", url = url, fileName = guessFileName(url),
             referer = referer, userAgent = userAgent, cookies = cookies,
         )
+        // Page links (YouTube, Facebook, TikTok, ...) go to yt-dlp; plain file / .m3u8 links skip it.
+        var siteError: String? = null
+        if (!looksLikeMedia(url)) {
+            try {
+                return@withContext ytdlOptions(url, referer, cookies)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                siteError = friendlyYtdlError(e)
+            }
+        }
+        try {
+            directOptions(url, item)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw FatalDownloadException(siteError ?: e.message ?: "Couldn't read this link")
+        }
+    }
+
+    private suspend fun directOptions(url: String, item: DownloadItem): List<QualityOption> = withContext(Dispatchers.IO) {
         if (url.substringBefore('?').lowercase(Locale.ROOT).endsWith(".m3u8")) {
             return@withContext hlsOptions(url, item)
         }
@@ -183,11 +213,251 @@ class DownloadEngine(private val app: Context, private val repo: DownloadReposit
         listOf(QualityOption("Original file", "$size · ${info.fileName}", url, isHls = false))
     }
 
+    // ---------------------------------------------------------------- yt-dlp (site links)
+
+    @Volatile
+    private var ytdlReady = false
+    private val ytdlLock = Any()
+
+    /** First use unpacks the bundled Python + yt-dlp + ffmpeg; afterwards yt-dlp self-updates at most once a day. */
+    private fun ensureYtdl() {
+        if (ytdlReady) return
+        synchronized(ytdlLock) {
+            if (ytdlReady) return
+            try {
+                YoutubeDL.getInstance().init(app)
+                FFmpeg.getInstance().init(app)
+            } catch (e: YoutubeDLException) {
+                throw FatalDownloadException("The video engine failed to start: ${e.message}")
+            }
+            ytdlReady = true
+            val prefs = app.getSharedPreferences("fetchy", Context.MODE_PRIVATE)
+            if (System.currentTimeMillis() - prefs.getLong("ytdl_updated", 0L) > 24L * 3600 * 1000) {
+                // Sites change constantly, so a stale yt-dlp is the #1 reason downloads break.
+                runCatching { YoutubeDL.getInstance().updateYoutubeDL(app, YoutubeDL.UpdateChannel.NIGHTLY) }
+                    .onSuccess { prefs.edit().putLong("ytdl_updated", System.currentTimeMillis()).apply() }
+            }
+        }
+    }
+
+    /** yt-dlp wants a Netscape cookie file; the in-app browser gives us a "a=b; c=d" header. */
+    private fun writeCookieFile(url: String, header: String?, file: File): File? {
+        if (header.isNullOrBlank()) return null
+        val host = Uri.parse(url).host ?: return null
+        val labels = host.split('.')
+        val domain = "." + labels.takeLast(2).joinToString(".")
+        val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+        for (pair in header.split(';')) {
+            val i = pair.indexOf('=')
+            if (i <= 0) continue
+            sb.append("$domain\tTRUE\t/\tFALSE\t0\t${pair.substring(0, i).trim()}\t${pair.substring(i + 1).trim()}\n")
+        }
+        file.writeText(sb.toString())
+        return file
+    }
+
+    private fun friendlyYtdlError(e: Throwable): String {
+        val raw = (e.message ?: e.javaClass.simpleName)
+        val line = raw.lines().lastOrNull { it.contains("ERROR:") } ?: raw.lines().lastOrNull { it.isNotBlank() } ?: raw
+        val msg = line.substringAfter("ERROR:").trim().replace(Regex("^\\[[^\\]]+\\][^:]*:\\s*"), "")
+        return when {
+            msg.contains("Unsupported URL", true) ->
+                "No video was found at this link. Open the page in the Browser tab and tap the download button when the video is playing."
+            msg.contains("sign in", true) || msg.contains("log in", true) || msg.contains("login", true) ||
+                msg.contains("cookies", true) || msg.contains("age", true) && msg.contains("confirm", true) ->
+                "This video needs you to be signed in. Sign in to the site in the Browser tab, then try again.\n\n$msg"
+            msg.contains("private", true) -> "This video is private."
+            msg.contains("drm", true) -> "This video is DRM-protected and can't be downloaded."
+            else -> msg.take(300).ifBlank { "Couldn't read this link" }
+        }
+    }
+
+    private fun ytdlOptions(url: String, referer: String?, cookies: String?): List<QualityOption> {
+        ensureYtdl()
+        val cookieFile = writeCookieFile(url, cookies, File(app.filesDir, "probe.cookies.txt"))
+        try {
+            val request = YoutubeDLRequest(url).addOption("--no-playlist").addOption("--no-warnings")
+            referer?.let { request.addOption("--referer", it) }
+            cookieFile?.let { request.addOption("--cookies", it.absolutePath) }
+            return buildYtdlOptions(url, YoutubeDL.getInstance().getInfo(request))
+        } finally {
+            cookieFile?.delete()
+        }
+    }
+
+    private fun buildYtdlOptions(url: String, info: VideoInfo): List<QualityOption> {
+        val title = info.title ?: info.fulltitle ?: "video"
+        val formats = info.formats.orEmpty()
+
+        fun sizeOf(f: VideoFormat): Long = when {
+            f.fileSize > 0 -> f.fileSize
+            f.fileSizeApproximate > 0 -> f.fileSizeApproximate
+            f.tbr > 0 && info.duration > 0 -> f.tbr * 125L * info.duration
+            else -> 0L
+        }
+
+        val videos = formats.filter { it.height > 0 && it.vcodec != "none" }
+        val audios = formats.filter { it.vcodec == "none" && it.acodec != "none" }
+        val audioSize = audios.maxOfOrNull { sizeOf(it) } ?: 0L
+        val out = mutableListOf<QualityOption>()
+
+        for (h in videos.map { it.height }.distinct().sortedDescending().take(8)) {
+            val best = videos.filter { it.height == h }.maxByOrNull { sizeOf(it) } ?: continue
+            val size = sizeOf(best) + if (best.acodec == "none") audioSize else 0L
+            val details = mutableListOf<String>()
+            best.ext?.takeIf { it.isNotBlank() }?.let { details += "mp4" }
+            if (best.fps > 30) details += "${best.fps} fps"
+            details += if (size > 0) "~" + formatBytes(size) else "size unknown"
+            out += QualityOption(
+                label = qualityLabel(h),
+                detail = details.joinToString(" · "),
+                url = url,
+                isHls = false,
+                ytArgs = listOf(
+                    "-f", "bv*[height<=$h]+ba/b[height<=$h]/b",
+                    "-S", "res,vcodec:h264,acodec:m4a",
+                    "--merge-output-format", "mp4",
+                ),
+                title = title,
+            )
+        }
+
+        if (out.isEmpty()) {
+            val size = if (info.fileSize > 0) info.fileSize else info.fileSizeApproximate
+            out += QualityOption(
+                label = "Best available",
+                detail = if (size > 0) "~" + formatBytes(size) else "size unknown",
+                url = url,
+                isHls = false,
+                ytArgs = listOf("-f", "bv*+ba/b", "--merge-output-format", "mp4"),
+                title = title,
+            )
+        }
+
+        out += QualityOption(
+            label = "Audio only · MP3",
+            detail = if (audioSize > 0) "~" + formatBytes(audioSize) else "best audio, converted to MP3",
+            url = url,
+            isHls = false,
+            ytArgs = listOf("-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"),
+            title = title,
+        )
+        return out
+    }
+
+    fun enqueueYtdl(
+        pageUrl: String,
+        title: String,
+        args: List<String>,
+        referer: String? = null,
+        userAgent: String? = null,
+        cookies: String? = null,
+    ): String {
+        val id = UUID.randomUUID().toString()
+        val ext = if (args.contains("--audio-format")) ".mp3" else ".mp4"
+        repo.add(
+            DownloadItem(
+                id = id,
+                url = pageUrl,
+                fileName = sanitizeFileName(title) + ext,
+                referer = referer,
+                userAgent = userAgent,
+                cookies = cookies,
+                ytdlp = true,
+                ytArgs = args,
+            )
+        )
+        start(id)
+        return id
+    }
+
+    private fun parseSize(value: String, unit: String): Long {
+        val mult = when (unit.uppercase(Locale.ROOT)) {
+            "K" -> 1024.0
+            "M" -> 1024.0 * 1024
+            "G" -> 1024.0 * 1024 * 1024
+            else -> 1.0
+        }
+        return ((value.toDoubleOrNull() ?: 0.0) * mult).toLong()
+    }
+
+    private val speedRegex = Regex("""at\s+([\d.]+)\s*([KMG]?)i?B/s""")
+    private val sizeRegex = Regex("""of\s+~?\s*([\d.]+)\s*([KMG]?)i?B""")
+
+    private suspend fun runYtdl(id: String) = coroutineScope {
+        val item = repo.get(id) ?: return@coroutineScope
+        ensureYtdl()
+        repo.update(id) { it.copy(status = Status.DOWNLOADING, error = null, speedBps = 0) }
+
+        val dir = File(workDir, id).also { it.mkdirs() }
+        val cookieFile = writeCookieFile(item.url, item.cookies, File(app.filesDir, "$id.cookies.txt"))
+
+        val request = YoutubeDLRequest(item.url)
+            .addOption("--no-playlist")
+            .addOption("--no-warnings")
+            .addOption("--windows-filenames")
+            .addOption("-o", "${dir.absolutePath}/%(title).100s.%(ext)s")
+            .addOption("--retries", 10)
+            .addOption("--fragment-retries", 10)
+            .addOption("--concurrent-fragments", 4)
+        request.addCommands(item.ytArgs)
+        item.referer?.let { request.addOption("--referer", it) }
+        cookieFile?.let { request.addOption("--cookies", it.absolutePath) }
+
+        // Pausing destroys the yt-dlp process the moment cancellation starts.
+        val handle = currentCoroutineContext().job.invokeOnCompletion(onCancelling = true) {
+            if (it != null) YoutubeDL.getInstance().destroyProcessById(id)
+        }
+        try {
+            YoutubeDL.getInstance().execute(request, id) { progress, eta, line ->
+                val speed = speedRegex.find(line)?.let { parseSize(it.groupValues[1], it.groupValues[2]) }
+                val total = sizeRegex.find(line)?.let { parseSize(it.groupValues[1], it.groupValues[2]) }
+                repo.update(id, persist = false) {
+                    it.copy(
+                        percent = progress.coerceAtLeast(0f),
+                        etaSec = eta,
+                        speedBps = speed ?: it.speedBps,
+                        totalBytes = if (total != null && total > 0) total else it.totalBytes,
+                    )
+                }
+            }
+        } catch (e: YoutubeDL.CanceledException) {
+            throw CancellationException("paused")
+        } catch (e: YoutubeDLException) {
+            throw FatalDownloadException(friendlyYtdlError(e))
+        } finally {
+            handle.dispose()
+            cookieFile?.delete()
+        }
+        currentCoroutineContext().ensureActive()
+
+        val result = dir.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && !it.name.contains(".part-") }
+            ?.maxByOrNull { it.length() }
+            ?: throw IOException("The download finished but no file was produced")
+
+        val name = result.name
+        val size = result.length()
+        val mime = guessMime(name)
+        val uri = exportToDownloads(app, result, name, mime)
+        dir.deleteRecursively()
+        repo.update(id) {
+            it.copy(
+                status = Status.COMPLETED, savedUri = uri.toString(), mimeType = mime, fileName = name,
+                totalBytes = size, percent = 100f, speedBps = 0, etaSec = -1, error = null,
+            )
+        }
+    }
+
     // ---------------------------------------------------------------- dispatch
 
     private suspend fun run(id: String) {
         val first = repo.get(id) ?: return
-        if (first.hlsUrl != null) runHls(id) else runFile(id)
+        when {
+            first.ytdlp -> runYtdl(id)
+            first.hlsUrl != null -> runHls(id)
+            else -> runFile(id)
+        }
     }
 
     // ---------------------------------------------------------------- plain files
@@ -349,7 +619,7 @@ class DownloadEngine(private val app: Context, private val repo: DownloadReposit
 
         val call = client.newCall(request)
         // Pausing cancels the coroutine; this aborts the blocking socket read immediately.
-        val handle = currentCoroutineContext().job.invokeOnCompletion { if (it != null) call.cancel() }
+        val handle = currentCoroutineContext().job.invokeOnCompletion(onCancelling = true) { if (it != null) call.cancel() }
         try {
             call.execute().use { resp ->
                 if (item.acceptsRanges && resp.code != 206) {
@@ -533,7 +803,7 @@ class DownloadEngine(private val app: Context, private val repo: DownloadReposit
             var written = 0L
             try {
                 val call = client.newCall(Request.Builder().url(url).applyHeaders(item).build())
-                val handle = currentCoroutineContext().job.invokeOnCompletion { if (it != null) call.cancel() }
+                val handle = currentCoroutineContext().job.invokeOnCompletion(onCancelling = true) { if (it != null) call.cancel() }
                 try {
                     call.execute().use { resp ->
                         if (!resp.isSuccessful) {
