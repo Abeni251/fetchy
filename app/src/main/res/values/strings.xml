@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Shows a floating download button while a video app or browser is open. Fetchy only watches which app is on screen, and reads the screen only at the moment you tap the button, to look for a video link.</string>
+</resources>

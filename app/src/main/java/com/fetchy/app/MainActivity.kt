@@ -1,6 +1,8 @@
 package com.fetchy.app
 
 import android.Manifest
+import android.content.ComponentName
+import android.provider.Settings
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -17,11 +19,20 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -33,6 +44,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -42,6 +54,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
@@ -136,17 +152,7 @@ fun FetchyRoot(incomingUrl: String?, onIncomingHandled: () -> Unit) {
             userAgent = userAgent,
             cookies = cookie,
             onPick = { option ->
-                if (option.ytArgs != null) {
-                    app.engine.enqueueYtdl(
-                        option.url, option.title ?: candidate.name, option.ytArgs,
-                        candidate.referer, userAgent, cookie,
-                    )
-                } else if (option.isHls) {
-                    val base = candidate.title ?: candidate.name.substringBeforeLast('.')
-                    app.engine.enqueueHls(option.url, "$base ${option.label}", candidate.referer, userAgent, cookie)
-                } else {
-                    app.engine.enqueue(option.url, candidate.name, candidate.referer, userAgent, cookie)
-                }
+                startPickedDownload(app, candidate, option, userAgent, cookie)
                 pending = null
                 Toast.makeText(context, "Download started", Toast.LENGTH_SHORT).show()
             },
@@ -179,16 +185,21 @@ fun FetchyRoot(incomingUrl: String?, onIncomingHandled: () -> Unit) {
     ) { padding ->
         Box(Modifier.padding(padding)) {
             if (tab == 0) {
-                DownloadsScreen(
-                    items = items,
-                    prefillUrl = incomingUrl,
-                    onPrefillConsumed = onIncomingHandled,
-                    onAdd = { url -> pending = MediaCandidate(url, guessFileName(url), null) },
-                    onPause = app.engine::pause,
-                    onResume = app.engine::start,
-                    onDelete = app.engine::delete,
-                    onOpen = { openFile(context, it) },
-                )
+                Column {
+                    FloatingButtonCard()
+                    Box(Modifier.weight(1f)) {
+                        DownloadsScreen(
+                            items = items,
+                            prefillUrl = incomingUrl,
+                            onPrefillConsumed = onIncomingHandled,
+                            onAdd = { url -> pending = MediaCandidate(url, guessFileName(url), null) },
+                            onPause = app.engine::pause,
+                            onResume = app.engine::start,
+                            onDelete = app.engine::delete,
+                            onOpen = { openFile(context, it) },
+                        )
+                    }
+                }
             } else {
                 BrowserScreen(controller = browser, onDownload = { pending = it })
             }
@@ -205,5 +216,63 @@ private fun openFile(context: Context, item: DownloadItem) {
         context.startActivity(intent)
     } catch (e: ActivityNotFoundException) {
         Toast.makeText(context, "No app can open this file", Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun isFloatingButtonEnabled(context: Context): Boolean {
+    val enabled = Settings.Secure.getString(
+        context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+    ) ?: return false
+    val me = ComponentName(context, FetchyAccessibilityService::class.java)
+    return enabled.split(':').any {
+        it.equals(me.flattenToString(), ignoreCase = true) || it.equals(me.flattenToShortString(), ignoreCase = true)
+    }
+}
+
+/** Shown until the floating download button is switched on in Android's Accessibility settings. */
+@Composable
+fun FloatingButtonCard() {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(isFloatingButtonEnabled(context)) }
+
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) enabled = isFloatingButtonEnabled(context)
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    if (enabled) return
+
+    Card(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
+        Column(Modifier.padding(16.dp)) {
+            Text("Floating download button", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Get a download button over YouTube, Facebook, Instagram, TikTok, X and your browser. " +
+                    "In Accessibility settings, open Installed apps (or Downloaded apps) \u2192 Fetchy and switch it on.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "If the switch is greyed out: open App info \u2192 \u22EE menu \u2192 Allow restricted settings, then try again.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row {
+                Button(onClick = {
+                    context.startActivity(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }) { Text("Turn on") }
+                Spacer(Modifier.width(8.dp))
+                TextButton(onClick = {
+                    context.startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }) { Text("App info") }
+            }
+        }
     }
 }

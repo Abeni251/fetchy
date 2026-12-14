@@ -27,6 +27,26 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 
+/** Starts the download for whichever quality row was tapped. */
+fun startPickedDownload(
+    app: FetchyApplication,
+    candidate: MediaCandidate,
+    option: QualityOption,
+    userAgent: String?,
+    cookies: String?,
+) {
+    when {
+        option.ytArgs != null -> app.engine.enqueueYtdl(
+            option.url, option.title ?: candidate.name, option.ytArgs, candidate.referer, userAgent, cookies,
+        )
+        option.isHls -> {
+            val base = candidate.title ?: candidate.name.substringBeforeLast('.')
+            app.engine.enqueueHls(option.url, "$base ${option.label}", candidate.referer, userAgent, cookies)
+        }
+        else -> app.engine.enqueue(option.url, candidate.name, candidate.referer, userAgent, cookies)
+    }
+}
+
 /** Looks at the link, then lists every quality it offers (like IDM's "Download File Info" list). */
 @Composable
 fun QualityDialog(

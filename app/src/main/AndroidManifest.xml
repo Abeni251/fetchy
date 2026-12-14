@@ -26,13 +26,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Share a link to Fetchy from any app -->
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
-            </intent-filter>
-
             <!-- Offer Fetchy when tapping a direct video link -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -43,6 +36,35 @@
                 <data android:mimeType="video/*" />
             </intent-filter>
         </activity>
+
+        <!-- Share -> Fetchy from any app: quality popup shown right over that app -->
+        <activity
+            android:name=".GrabLinkActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="Fetchy"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Fetchy.Transparent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <!-- Floating download button over video apps and browsers -->
+        <service
+            android:name=".FetchyAccessibilityService"
+            android:exported="true"
+            android:label="Fetchy download button"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
 
         <service
             android:name=".DownloadService"

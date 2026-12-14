@@ -20,6 +20,12 @@ private val MEDIA_EXTENSIONS = setOf(
     "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac", "m3u8",
 )
 
+/** First http(s) link inside shared/copied text (which often has a caption around it). */
+fun extractUrl(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    return Regex("https?://\\S+").find(text)?.value?.trimEnd('.', ',', ')', ']', '"', '\'', '>')
+}
+
 fun formatBytes(bytes: Long): String {
     if (bytes < 0) return "?"
     val units = arrayOf("B", "KB", "MB", "GB", "TB")
