@@ -42,6 +42,12 @@ class FetchyAccessibilityService : AccessibilityService() {
             "com.brave.browser", "com.microsoft.emmx", "com.opera.browser", "com.opera.mini.native",
             "com.kiwibrowser.browser", "com.duckduckgo.mobile.android", "com.vivaldi.browser",
         )
+        // Screens where a download button makes no sense.
+        val NEVER_SHOW = setOf(
+            "com.android.settings", "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller", "com.google.android.packageinstaller",
+            "com.android.packageinstaller",
+        )
         val URL_LIKE = Regex("""^(https?://)?([\w-]+\.)+[a-z]{2,}/\S{3,}$""", RegexOption.IGNORE_CASE)
     }
 
@@ -69,7 +75,16 @@ class FetchyAccessibilityService : AccessibilityService() {
             currentPkg = pkg
             hiddenForThisApp = false
         }
-        if ((pkg in VIDEO_APPS || pkg in BROWSERS) && !hiddenForThisApp) showBubble() else hideBubble()
+        val everywhere = prefs.getBoolean("bubble_all_apps", true)
+        val eligible = pkg != packageName && pkg !in NEVER_SHOW && pkg !in homePackages() &&
+            (everywhere || pkg in VIDEO_APPS || pkg in BROWSERS)
+        if (eligible && !hiddenForThisApp) showBubble() else hideBubble()
+    }
+
+    /** The home screen / launcher app(s): no video there, so no button. */
+    private fun homePackages(): Set<String> {
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        return packageManager.queryIntentActivities(home, 0).map { it.activityInfo.packageName }.toSet()
     }
 
     override fun onInterrupt() = hideBubble()

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -52,6 +53,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -243,7 +245,30 @@ fun FloatingButtonCard() {
         owner.lifecycle.addObserver(observer)
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
-    if (enabled) return
+    if (enabled) {
+        val prefs = remember { context.getSharedPreferences("fetchy", Context.MODE_PRIVATE) }
+        var everywhere by remember { mutableStateOf(prefs.getBoolean("bubble_all_apps", true)) }
+        Card(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
+            Row(
+                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Download button in all apps", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (everywhere) "Shown over every app. Press and hold it to hide it until you switch apps."
+                        else "Shown only over video apps and browsers.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Switch(checked = everywhere, onCheckedChange = {
+                    everywhere = it
+                    prefs.edit().putBoolean("bubble_all_apps", it).apply()
+                })
+            }
+        }
+        return
+    }
 
     Card(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
         Column(Modifier.padding(16.dp)) {
