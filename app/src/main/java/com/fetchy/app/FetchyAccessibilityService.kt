@@ -42,6 +42,11 @@ class FetchyAccessibilityService : AccessibilityService() {
             "com.brave.browser", "com.microsoft.emmx", "com.opera.browser", "com.opera.mini.native",
             "com.kiwibrowser.browser", "com.duckduckgo.mobile.android", "com.vivaldi.browser",
         )
+        val OVERLAY_PACKAGES = setOf(
+            "com.samsung.android.app.cocktailbarservice", "com.samsung.android.dynamicspot",
+            "com.samsung.android.app.taskedge", "com.samsung.android.app.routines",
+            "com.samsung.android.rubin.app", "com.google.android.googlequicksearchbox",
+        )
         // Screens where a download button makes no sense.
         val NEVER_SHOW = setOf(
             "com.android.settings", "com.android.permissioncontroller",
@@ -68,8 +73,18 @@ class FetchyAccessibilityService : AccessibilityService() {
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
 
-        // Notification shade, keyboards and system pop-ups don't change which app you're in.
-        if (pkg == "com.android.systemui" || pkg == "android" || pkg in keyboardPackages()) return
+        // The button's own window fires events too. Treating those as "app changed" made it hide and
+        // reappear in a loop (blinking). Only real Fetchy screens count as leaving the video app.
+        if (pkg == packageName) {
+            if (event.className?.toString()?.startsWith("$packageName.") == true) {
+                currentPkg = pkg
+                hideBubble()
+            }
+            return
+        }
+
+        // Notification shade, keyboards, Samsung edge panels and system pop-ups don't change which app you're in.
+        if (pkg == "com.android.systemui" || pkg == "android" || pkg in OVERLAY_PACKAGES || pkg in keyboardPackages()) return
 
         if (pkg != currentPkg) {
             currentPkg = pkg
